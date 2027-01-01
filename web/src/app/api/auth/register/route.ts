@@ -4,7 +4,8 @@ import { z } from "zod";
 import { getDb } from "@/db";
 import { errorResponse, zodErrorResponse } from "@/lib/errors";
 import { checkAndConsumeRateLimit, getClientIp } from "@/lib/rate-limit";
-import { createSupabaseAuthClient } from "@/lib/supabase";
+import { registerUserService } from "@/lib/services/auth-service";
+import { ServiceError } from "@/lib/services/device-service";
 
 const registerSchema = z.object({
   email: z.string().trim().email("Format email tidak valid."),
@@ -44,27 +45,13 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const supabase = createSupabaseAuthClient();
-  const { data, error } = await supabase.auth.signUp({
-    email: parsed.data.email,
-    password: parsed.data.password,
-  });
-
-  if (error) {
-    const status = error.status && error.status >= 400 ? error.status : 400;
-    return errorResponse(status, "AUTH_REGISTER_FAILED", error.message);
+  try {
+    const session = await registerUserService(db, parsed.data);
+    return NextResponse.json(session, { status: 201 });
+  } catch (err) {
+    if (err instanceof ServiceError) {
+      return errorResponse(err.status, err.code, err.message);
+    }
+    throw err;
   }
-
-  return NextResponse.json(
-    {
-      user: data.user
-        ? { id: data.user.id, email: data.user.email ?? null }
-        : null,
-      accessToken: data.session?.access_token ?? null,
-      refreshToken: data.session?.refresh_token ?? null,
-      expiresAt: data.session?.expires_at ?? null,
-      requiresEmailConfirmation: !data.session,
-    },
-    { status: 201 }
-  );
 }

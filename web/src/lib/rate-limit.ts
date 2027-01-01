@@ -42,7 +42,7 @@ export async function checkAndConsumeRateLimit(
         windowStart: now,
         blockedUntil: null,
       })
-      .onConflictDoNothing();
+      .onDuplicateKeyUpdate({ set: { key: opts.key } });
     return { allowed: true, retryAfterSec: 0 };
   }
 

@@ -1,130 +1,151 @@
 import {
+  bigint,
   boolean,
-  doublePrecision,
+  datetime,
+  double,
   index,
-  integer,
-  jsonb,
-  pgTable,
-  serial,
-  text,
-  timestamp,
-  uuid,
-} from "drizzle-orm/pg-core";
+  int,
+  json,
+  mysqlTable,
+  uniqueIndex,
+  varchar,
+} from "drizzle-orm/mysql-core";
 
-export const devices = pgTable("devices", {
-  id: text("id").primaryKey(),
-  deviceKeyHash: text("device_key_hash").notNull(),
-  pairingCodeHash: text("pairing_code_hash"),
-  ownerId: uuid("owner_id"),
-  name: text("name"),
-  lastSeenAt: timestamp("last_seen_at", { withTimezone: true }),
-  sleepUntil: timestamp("sleep_until", { withTimezone: true }),
-  createdAt: timestamp("created_at", { withTimezone: true })
-    .defaultNow()
-    .notNull(),
-  updatedAt: timestamp("updated_at", { withTimezone: true })
-    .defaultNow()
-    .notNull(),
-});
+export const users = mysqlTable(
+  "users",
+  {
+    id: varchar("id", { length: 36 }).primaryKey(),
+    email: varchar("email", { length: 255 }).notNull(),
+    passwordHash: varchar("password_hash", { length: 255 }).notNull(),
+    createdAt: datetime("created_at", { mode: "date", fsp: 3 }).notNull(),
+  },
+  (table) => [uniqueIndex("users_email_idx").on(table.email)]
+);
 
-export const readings = pgTable(
+export const refreshTokens = mysqlTable(
+  "refresh_tokens",
+  {
+    id: varchar("id", { length: 36 }).primaryKey(),
+    userId: varchar("user_id", { length: 36 })
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    tokenHash: varchar("token_hash", { length: 64 }).notNull(),
+    expiresAt: datetime("expires_at", { mode: "date", fsp: 3 }).notNull(),
+    revokedAt: datetime("revoked_at", { mode: "date", fsp: 3 }),
+    createdAt: datetime("created_at", { mode: "date", fsp: 3 }).notNull(),
+  },
+  (table) => [
+    uniqueIndex("refresh_tokens_hash_idx").on(table.tokenHash),
+    index("refresh_tokens_user_idx").on(table.userId),
+  ]
+);
+
+export const devices = mysqlTable(
+  "devices",
+  {
+    id: varchar("id", { length: 64 }).primaryKey(),
+    deviceKeyHash: varchar("device_key_hash", { length: 255 }).notNull(),
+    pairingCodeHash: varchar("pairing_code_hash", { length: 64 }),
+    ownerId: varchar("owner_id", { length: 36 }).references(() => users.id, {
+      onDelete: "set null",
+    }),
+    name: varchar("name", { length: 100 }),
+    lastSeenAt: datetime("last_seen_at", { mode: "date", fsp: 3 }),
+    sleepUntil: datetime("sleep_until", { mode: "date", fsp: 3 }),
+    createdAt: datetime("created_at", { mode: "date", fsp: 3 }).notNull(),
+    updatedAt: datetime("updated_at", { mode: "date", fsp: 3 }).notNull(),
+  },
+  (table) => [
+    index("devices_owner_idx").on(table.ownerId),
+    index("devices_pairing_hash_idx").on(table.pairingCodeHash),
+  ]
+);
+
+export const readings = mysqlTable(
   "readings",
   {
-    id: serial("id").primaryKey(),
-    deviceId: text("device_id")
+    id: bigint("id", { mode: "number", unsigned: true })
+      .autoincrement()
+      .primaryKey(),
+    deviceId: varchar("device_id", { length: 64 })
       .notNull()
       .references(() => devices.id, { onDelete: "cascade" }),
-    temperatureC: doublePrecision("temperature_c").notNull(),
-    turbidityRaw: doublePrecision("turbidity_raw").notNull(),
-    waterLevel: text("water_level").notNull(),
+    temperatureC: double("temperature_c").notNull(),
+    turbidityRaw: double("turbidity_raw").notNull(),
+    waterLevel: varchar("water_level", { length: 16 }).notNull(),
     pumpOn: boolean("pump_on").notNull(),
     filterCleaning: boolean("filter_cleaning").notNull(),
-    recordedAt: timestamp("recorded_at", { withTimezone: true })
-      .defaultNow()
-      .notNull(),
+    recordedAt: datetime("recorded_at", { mode: "date", fsp: 3 }).notNull(),
   },
   (table) => [
     index("readings_device_recorded_idx").on(table.deviceId, table.recordedAt),
   ]
 );
 
-export const commands = pgTable(
+export const commands = mysqlTable(
   "commands",
   {
-    id: uuid("id").primaryKey(),
-    deviceId: text("device_id")
+    id: varchar("id", { length: 36 }).primaryKey(),
+    deviceId: varchar("device_id", { length: 64 })
       .notNull()
       .references(() => devices.id, { onDelete: "cascade" }),
-    type: text("type").notNull(),
-    payload: jsonb("payload")
-      .$type<Record<string, unknown>>()
-      .default({})
-      .notNull(),
-    status: text("status").default("pending").notNull(),
-    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
-    ackedAt: timestamp("acked_at", { withTimezone: true }),
-    ackDetail: jsonb("ack_detail").$type<Record<string, unknown>>(),
-    createdAt: timestamp("created_at", { withTimezone: true })
-      .defaultNow()
-      .notNull(),
+    type: varchar("type", { length: 32 }).notNull(),
+    payload: json("payload").$type<Record<string, unknown>>().notNull(),
+    status: varchar("status", { length: 16 }).notNull(),
+    expiresAt: datetime("expires_at", { mode: "date", fsp: 3 }).notNull(),
+    ackedAt: datetime("acked_at", { mode: "date", fsp: 3 }),
+    ackDetail: json("ack_detail").$type<Record<string, unknown> | null>(),
+    createdAt: datetime("created_at", { mode: "date", fsp: 3 }).notNull(),
   },
   (table) => [
     index("commands_device_status_idx").on(table.deviceId, table.status),
   ]
 );
 
-export const schedules = pgTable("schedules", {
-  id: uuid("id").defaultRandom().primaryKey(),
-  deviceId: text("device_id")
+export const schedules = mysqlTable("schedules", {
+  id: varchar("id", { length: 36 }).primaryKey(),
+  deviceId: varchar("device_id", { length: 64 })
     .notNull()
     .references(() => devices.id, { onDelete: "cascade" }),
-  hour: integer("hour").notNull(),
-  minute: integer("minute").notNull(),
-  portions: integer("portions").default(1).notNull(),
+  hour: int("hour").notNull(),
+  minute: int("minute").notNull(),
+  portions: int("portions").default(1).notNull(),
   enabled: boolean("enabled").default(true).notNull(),
-  createdAt: timestamp("created_at", { withTimezone: true })
-    .defaultNow()
-    .notNull(),
+  createdAt: datetime("created_at", { mode: "date", fsp: 3 }).notNull(),
 });
 
-export const settings = pgTable("settings", {
-  deviceId: text("device_id")
+export const settings = mysqlTable("settings", {
+  deviceId: varchar("device_id", { length: 64 })
     .primaryKey()
     .references(() => devices.id, { onDelete: "cascade" }),
-  tempWarningC: doublePrecision("temp_warning_c").default(30).notNull(),
-  tempDangerC: doublePrecision("temp_danger_c").default(32).notNull(),
-  turbidityWarning: doublePrecision("turbidity_warning").default(40).notNull(),
-  turbidityDanger: doublePrecision("turbidity_danger").default(70).notNull(),
-  maxManualFeedsPerDay: integer("max_manual_feeds_per_day")
-    .default(3)
-    .notNull(),
-  updatedAt: timestamp("updated_at", { withTimezone: true })
-    .defaultNow()
-    .notNull(),
+  tempWarningC: double("temp_warning_c").default(30).notNull(),
+  tempDangerC: double("temp_danger_c").default(32).notNull(),
+  turbidityWarning: double("turbidity_warning").default(40).notNull(),
+  turbidityDanger: double("turbidity_danger").default(70).notNull(),
+  maxManualFeedsPerDay: int("max_manual_feeds_per_day").default(3).notNull(),
+  updatedAt: datetime("updated_at", { mode: "date", fsp: 3 }).notNull(),
 });
 
-export const logs = pgTable(
+export const logs = mysqlTable(
   "logs",
   {
-    id: text("id").primaryKey(),
-    deviceId: text("device_id")
+    id: varchar("id", { length: 64 }).primaryKey(),
+    deviceId: varchar("device_id", { length: 64 })
       .notNull()
       .references(() => devices.id, { onDelete: "cascade" }),
-    level: text("level").notNull(),
-    code: text("code").notNull(),
-    message: text("message").notNull(),
-    createdAt: timestamp("created_at", { withTimezone: true })
-      .defaultNow()
-      .notNull(),
+    level: varchar("level", { length: 16 }).notNull(),
+    code: varchar("code", { length: 64 }).notNull(),
+    message: varchar("message", { length: 500 }).notNull(),
+    createdAt: datetime("created_at", { mode: "date", fsp: 3 }).notNull(),
   },
-  (table) => [index("logs_device_created_idx").on(table.deviceId, table.createdAt)]
+  (table) => [
+    index("logs_device_created_idx").on(table.deviceId, table.createdAt),
+  ]
 );
 
-export const rateLimits = pgTable("rate_limits", {
-  key: text("key").primaryKey(),
-  attempts: integer("attempts").default(1).notNull(),
-  windowStart: timestamp("window_start", { withTimezone: true })
-    .defaultNow()
-    .notNull(),
-  blockedUntil: timestamp("blocked_until", { withTimezone: true }),
+export const rateLimits = mysqlTable("rate_limits", {
+  key: varchar("key", { length: 128 }).primaryKey(),
+  attempts: int("attempts").default(1).notNull(),
+  windowStart: datetime("window_start", { mode: "date", fsp: 3 }).notNull(),
+  blockedUntil: datetime("blocked_until", { mode: "date", fsp: 3 }),
 });

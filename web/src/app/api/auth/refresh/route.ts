@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 
+import { getDb } from "@/db";
 import { errorResponse, zodErrorResponse } from "@/lib/errors";
-import { createSupabaseAuthClient } from "@/lib/supabase";
+import { refreshSessionService } from "@/lib/services/auth-service";
+import { ServiceError } from "@/lib/services/device-service";
 
 const refreshSchema = z.object({
   refreshToken: z.string().min(1, "Refresh token wajib diisi."),
@@ -21,23 +23,14 @@ export async function POST(request: NextRequest) {
     return zodErrorResponse(parsed.error);
   }
 
-  const supabase = createSupabaseAuthClient();
-  const { data, error } = await supabase.auth.refreshSession({
-    refresh_token: parsed.data.refreshToken,
-  });
-
-  if (error || !data.session || !data.user) {
-    return errorResponse(
-      401,
-      "INVALID_REFRESH_TOKEN",
-      "Sesi tidak dapat diperbarui, silakan masuk ulang."
-    );
+  const db = getDb();
+  try {
+    const session = await refreshSessionService(db, parsed.data);
+    return NextResponse.json(session, { status: 200 });
+  } catch (err) {
+    if (err instanceof ServiceError) {
+      return errorResponse(err.status, err.code, err.message);
+    }
+    throw err;
   }
-
-  return NextResponse.json({
-    user: { id: data.user.id, email: data.user.email ?? null },
-    accessToken: data.session.access_token,
-    refreshToken: data.session.refresh_token,
-    expiresAt: data.session.expires_at ?? null,
-  });
 }

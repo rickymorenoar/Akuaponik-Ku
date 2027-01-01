@@ -3,19 +3,17 @@ import type { NextRequest } from "next/server";
 
 import type { AppDb } from "@/db";
 import { devices } from "@/db/schema";
-import { verifyDeviceKey } from "./crypto";
+import { verifyAccessToken, verifyDeviceKey } from "./crypto";
 import { errorResponse } from "./errors";
-import { createSupabaseAuthClient } from "./supabase";
 
 export interface AuthenticatedUser {
   id: string;
-  email: string | null;
+  email: string;
 }
 
-export async function authenticateUser(request: NextRequest): Promise<
+export function authenticateUser(request: NextRequest):
   | { ok: true; user: AuthenticatedUser }
-  | { ok: false; response: ReturnType<typeof errorResponse> }
-> {
+  | { ok: false; response: ReturnType<typeof errorResponse> } {
   const header = request.headers.get("authorization");
   if (!header || !header.startsWith("Bearer ")) {
     return {
@@ -36,9 +34,8 @@ export async function authenticateUser(request: NextRequest): Promise<
     };
   }
 
-  const supabase = createSupabaseAuthClient();
-  const { data, error } = await supabase.auth.getUser(token);
-  if (error || !data.user) {
+  const payload = verifyAccessToken(token);
+  if (!payload) {
     return {
       ok: false,
       response: errorResponse(
@@ -52,8 +49,8 @@ export async function authenticateUser(request: NextRequest): Promise<
   return {
     ok: true,
     user: {
-      id: data.user.id,
-      email: data.user.email ?? null,
+      id: payload.sub,
+      email: payload.email,
     },
   };
 }

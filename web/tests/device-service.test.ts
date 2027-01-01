@@ -1,6 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 
+import { getAuthSecret, verifyAccessToken } from "@/lib/crypto";
 import { checkAndConsumeRateLimit } from "@/lib/rate-limit";
+import {
+  loginUserService,
+  logoutUserService,
+  refreshSessionService,
+  registerUserService,
+} from "@/lib/services/auth-service";
 import {
   ackDeviceCommandService,
   claimDeviceService,
@@ -13,11 +20,87 @@ import {
 } from "@/lib/services/device-service";
 import { createInMemoryDb } from "./in-memory-db";
 
-describe("Backend Akuaponik Ku", () => {
+describe("Backend Akuaponik Ku (TiDB + Auth)", () => {
+  beforeAll(() => {
+    process.env.AUTH_SECRET =
+      "test-secret-key-minimal-32-characters-long-12345";
+  });
+
+  it("Menolak jalan jika AUTH_SECRET kosong atau kurang dari 32 karakter", () => {
+    const prev = process.env.AUTH_SECRET;
+    process.env.AUTH_SECRET = "terlalu-pendek";
+    expect(() => getAuthSecret()).toThrow(/32 karakter/);
+    process.env.AUTH_SECRET = "";
+    expect(() => getAuthSecret()).toThrow(/32 karakter/);
+    process.env.AUTH_SECRET = prev;
+  });
+
+  it("Daftar, login, refresh token, dan logout mencabut refresh token", async () => {
+    const db = createInMemoryDb();
+
+    const registered = await registerUserService(db, {
+      email: "UserA@example.com",
+      password: "PasswordAman123",
+    });
+    expect(registered.user.email).toBe("usera@example.com");
+    expect(verifyAccessToken(registered.accessToken)?.sub).toBe(
+      registered.user.id
+    );
+
+    // Email duplikat ditolak
+    await expect(
+      registerUserService(db, {
+        email: "usera@example.com",
+        password: "PasswordLain123",
+      })
+    ).rejects.toMatchObject({ status: 409, code: "EMAIL_ALREADY_EXISTS" });
+
+    // Login dengan password salah ditolak
+    await expect(
+      loginUserService(db, {
+        email: "usera@example.com",
+        password: "SalahPassword",
+      })
+    ).rejects.toMatchObject({ status: 401, code: "INVALID_CREDENTIALS" });
+
+    // Login berhasil
+    const loggedIn = await loginUserService(db, {
+      email: "usera@example.com",
+      password: "PasswordAman123",
+    });
+
+    // Refresh token memutar token lama
+    const refreshed = await refreshSessionService(db, {
+      refreshToken: loggedIn.refreshToken,
+    });
+    expect(refreshed.refreshToken).not.toBe(loggedIn.refreshToken);
+
+    // Token lama yang sudah dirotasi ditolak
+    await expect(
+      refreshSessionService(db, {
+        refreshToken: loggedIn.refreshToken,
+      })
+    ).rejects.toMatchObject({ status: 401, code: "INVALID_REFRESH_TOKEN" });
+
+    // Logout mencabut refresh token aktif
+    await logoutUserService(db, { refreshToken: refreshed.refreshToken });
+    await expect(
+      refreshSessionService(db, {
+        refreshToken: refreshed.refreshToken,
+      })
+    ).rejects.toMatchObject({ status: 401, code: "INVALID_REFRESH_TOKEN" });
+  });
+
   it("User A tidak bisa melihat atau mengirim perintah ke alat User B", async () => {
     const db = createInMemoryDb();
-    const userA = "11111111-1111-4111-8111-111111111111";
-    const userB = "22222222-2222-4222-8222-222222222222";
+    const userA = await registerUserService(db, {
+      email: "usera@example.com",
+      password: "PasswordA123",
+    });
+    const userB = await registerUserService(db, {
+      email: "userb@example.com",
+      password: "PasswordB123",
+    });
 
     await registerDeviceService(db, {
       deviceId: "esp32-user-b",
@@ -26,23 +109,21 @@ describe("Backend Akuaponik Ku", () => {
     });
 
     await claimDeviceService(db, {
-      userId: userB,
+      userId: userB.user.id,
       pairingCode: "BBBB1111",
       name: "Kolam User B",
     });
 
-    // User A tidak boleh melihat alat User B
-    const listA = await listUserDevicesService(db, userA);
+    const listA = await listUserDevicesService(db, userA.user.id);
     expect(listA).toHaveLength(0);
 
-    const listB = await listUserDevicesService(db, userB);
+    const listB = await listUserDevicesService(db, userB.user.id);
     expect(listB).toHaveLength(1);
     expect(listB[0].name).toBe("Kolam User B");
 
-    // User A tidak boleh mengirim perintah ke alat User B
     await expect(
       createDeviceCommandService(db, {
-        userId: userA,
+        userId: userA.user.id,
         deviceId: "esp32-user-b",
         type: "feed",
       })
@@ -52,7 +133,7 @@ describe("Backend Akuaponik Ku", () => {
     });
   });
 
-  it("Kepemilikan hanya dilepas saat tanda reset tombol dikirim, bukan saat restart", async () => {
+  it("Klaim alat atomik & kepemilikan hanya dilepas saat tanda reset tombol dikirim", async () => {
     const db = createInMemoryDb();
     const userA = "11111111-1111-4111-8111-111111111111";
     const userB = "22222222-2222-4222-8222-222222222222";
@@ -63,22 +144,27 @@ describe("Backend Akuaponik Ku", () => {
       deviceKey: key,
       pairingCode: "CODE0001",
     });
-    await claimDeviceService(db, {
-      userId: userA,
-      pairingCode: "CODE0001",
-      name: "Kolam Teras",
-    });
 
-    // Kode pairing hanya berlaku sekali
-    await expect(
+    // Simulasi dua akun mencoba mengklaim kode pairing yang sama bersamaan
+    const results = await Promise.allSettled([
+      claimDeviceService(db, {
+        userId: userA,
+        pairingCode: "CODE0001",
+        name: "Kolam Teras",
+      }),
       claimDeviceService(db, {
         userId: userB,
         pairingCode: "CODE0001",
         name: "Kolam B",
-      })
-    ).rejects.toMatchObject({ code: "PAIRING_CODE_INVALID" });
+      }),
+    ]);
 
-    // Restart / daftar ulang tanpa tanda reset -> kepemilikan tetap User A
+    const fulfilled = results.filter((r) => r.status === "fulfilled");
+    const rejected = results.filter((r) => r.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+
+    // Restart biasa tanpa tanda reset -> kepemilikan tetap User A
     const restartRes = await registerDeviceService(db, {
       deviceId: "esp32-01",
       deviceKey: key,
@@ -109,7 +195,6 @@ describe("Backend Akuaponik Ku", () => {
     expect(resetRes.ownershipReset).toBe(true);
     expect(await listUserDevicesService(db, userA)).toHaveLength(0);
 
-    // User B sekarang bisa mengklaim memakai kode baru
     await claimDeviceService(db, {
       userId: userB,
       pairingCode: "CODE9999",
@@ -136,7 +221,6 @@ describe("Backend Akuaponik Ku", () => {
       now,
     });
 
-    // Kirim perintah makan ke-1
     const cmd1 = await createDeviceCommandService(db, {
       userId: userA,
       deviceId: "esp32-feed",
@@ -144,7 +228,6 @@ describe("Backend Akuaponik Ku", () => {
       now,
     });
 
-    // Masih pending -> perintah makan ke-2 ditolak
     await expect(
       createDeviceCommandService(db, {
         userId: userA,
@@ -154,7 +237,6 @@ describe("Backend Akuaponik Ku", () => {
       })
     ).rejects.toMatchObject({ status: 409, code: "FEED_ALREADY_PENDING" });
 
-    // ESP32 poll dan ack perintah ke-1
     const polled = await pollDeviceCommandsService(db, "esp32-feed", now);
     expect(polled).toHaveLength(1);
     expect(polled[0].id).toBe(cmd1.id);
@@ -166,7 +248,6 @@ describe("Backend Akuaponik Ku", () => {
       now,
     });
 
-    // Ack kedua untuk id perintah sama ditolak (anti dobel)
     await expect(
       ackDeviceCommandService(db, {
         deviceId: "esp32-feed",
@@ -176,12 +257,10 @@ describe("Backend Akuaponik Ku", () => {
       })
     ).rejects.toMatchObject({ status: 409, code: "COMMAND_ALREADY_ACKED" });
 
-    // Poll lagi tidak mengembalikan perintah yang sudah di-ack
     expect(await pollDeviceCommandsService(db, "esp32-feed", now)).toHaveLength(
       0
     );
 
-    // Pakan ke-2 & ke-3 di hari yang sama berhasil
     const cmd2 = await createDeviceCommandService(db, {
       userId: userA,
       deviceId: "esp32-feed",
@@ -208,7 +287,6 @@ describe("Backend Akuaponik Ku", () => {
       now,
     });
 
-    // Pakan ke-4 ditolak karena batas harian (3x)
     await expect(
       createDeviceCommandService(db, {
         userId: userA,

@@ -1,26 +1,22 @@
-import { drizzle } from "drizzle-orm/postgres-js";
-import postgres from "postgres";
+import { connect } from "@tidbcloud/serverless";
+import { drizzle } from "drizzle-orm/tidb-serverless";
 
 import * as schema from "./schema";
 
 const globalForDb = globalThis as unknown as {
-  postgresClient: ReturnType<typeof postgres> | undefined;
+  tidbDb: ReturnType<typeof drizzle<typeof schema>> | undefined;
 };
 
-function createClient() {
-  const url = process.env.DATABASE_URL;
-  if (!url) {
-    throw new Error("DATABASE_URL belum diatur di web/.env");
-  }
-  // Supabase Transaction Pooler (port 6543) tidak mendukung prepared statements.
-  return postgres(url, { prepare: false });
-}
-
 export function getDb() {
-  if (!globalForDb.postgresClient) {
-    globalForDb.postgresClient = createClient();
+  if (!globalForDb.tidbDb) {
+    const url = process.env.DATABASE_URL;
+    if (!url) {
+      throw new Error("DATABASE_URL belum diatur di web/.env");
+    }
+    const client = connect({ url });
+    globalForDb.tidbDb = drizzle({ client, schema });
   }
-  return drizzle(globalForDb.postgresClient, { schema });
+  return globalForDb.tidbDb;
 }
 
 export type AppDb = ReturnType<typeof getDb>;

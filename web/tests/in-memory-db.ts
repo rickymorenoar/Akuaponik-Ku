@@ -2,14 +2,18 @@ import type { AppDb } from "@/db";
 import {
   commands,
   devices,
-  readings,
   rateLimits,
+  readings,
+  refreshTokens,
   settings,
+  users,
 } from "@/db/schema";
 
 type Row = Record<string, unknown>;
 
 function tableNameOf(table: unknown): string {
+  if (table === users) return "users";
+  if (table === refreshTokens) return "refresh_tokens";
   if (table === devices) return "devices";
   if (table === readings) return "readings";
   if (table === commands) return "commands";
@@ -21,6 +25,11 @@ function tableNameOf(table: unknown): string {
 function getColumnKey(col: { name?: string }): string {
   const map: Record<string, string> = {
     id: "id",
+    email: "email",
+    password_hash: "passwordHash",
+    user_id: "userId",
+    token_hash: "tokenHash",
+    revoked_at: "revokedAt",
     device_key_hash: "deviceKeyHash",
     pairing_code_hash: "pairingCodeHash",
     owner_id: "ownerId",
@@ -103,7 +112,6 @@ function matchWhere(row: Row, expr: unknown): boolean {
 
   const colChunk = chunks.find(isColumnChunk);
   if (!colChunk) {
-    // Compound expression seperti `and(...)` atau wrapper `(...)`
     const subExprs = chunks.filter(isSqlChunk);
     if (subExprs.length > 0) {
       return subExprs.every((sub) => matchWhere(row, sub));
@@ -117,7 +125,15 @@ function matchWhere(row: Row, expr: unknown): boolean {
   const opsText = chunks
     .filter(isStringChunk)
     .flatMap((c) => c.value)
-    .join(" ");
+    .join(" ")
+    .toLowerCase();
+
+  if (opsText.includes("is null")) {
+    return actual === null || actual === undefined;
+  }
+  if (opsText.includes("is not null")) {
+    return actual !== null && actual !== undefined;
+  }
 
   const paramValues: unknown[] = [];
   for (const c of chunks) {
@@ -167,6 +183,8 @@ function toComparable(
 
 export function createInMemoryDb(): AppDb {
   const store: Record<string, Row[]> = {
+    users: [],
+    refresh_tokens: [],
     devices: [],
     readings: [],
     commands: [],
@@ -227,7 +245,6 @@ export function createInMemoryDb(): AppDb {
             record.turbidityDanger ??= 70;
             record.maxManualFeedsPerDay ??= 3;
           }
-          let skip = false;
           const pkKey =
             tName === "settings"
               ? "deviceId"
@@ -235,34 +252,51 @@ export function createInMemoryDb(): AppDb {
                 ? "key"
                 : "id";
 
-          const commit = () => {
-            if (skip) {
-              const exists = store[tName].some(
-                (r) => r[pkKey] === record[pkKey]
+          const commit = (mode: "insert" | "skip" | "upsert", patch?: Row) => {
+            const existing = store[tName].find(
+              (r) => r[pkKey] === record[pkKey]
+            );
+            if (existing) {
+              if (mode === "skip") return { rowsAffected: 0 };
+              if (mode === "upsert") {
+                Object.assign(existing, patch ?? record);
+                return { rowsAffected: 1 };
+              }
+              throw new Error(`Duplicate entry for ${String(record[pkKey])}`);
+            }
+            if (tName === "users") {
+              const dupEmail = store.users.some(
+                (u) => u.email === record.email
               );
-              if (exists) return [];
+              if (dupEmail) {
+                throw new Error(`Duplicate entry for email`);
+              }
             }
             store[tName].push(record);
-            return [record];
+            return { rowsAffected: 1 };
           };
 
           return {
             onConflictDoNothing() {
-              skip = true;
-              return Promise.resolve(commit());
+              return Promise.resolve(commit("skip"));
             },
-            returning() {
-              return Promise.resolve(commit());
+            onDuplicateKeyUpdate(opts: { set: Row }) {
+              return Promise.resolve(commit("upsert", opts.set));
             },
-            then<TResult1 = Row[], TResult2 = never>(
+            then<TResult1 = { rowsAffected: number }, TResult2 = never>(
               onfulfilled?:
-                | ((value: Row[]) => TResult1 | PromiseLike<TResult1>)
+                | ((value: { rowsAffected: number }) =>
+                    | TResult1
+                    | PromiseLike<TResult1>)
                 | null,
               onrejected?:
                 | ((reason: unknown) => TResult2 | PromiseLike<TResult2>)
                 | null
             ) {
-              return Promise.resolve(commit()).then(onfulfilled, onrejected);
+              return Promise.resolve(commit("insert")).then(
+                onfulfilled,
+                onrejected
+              );
             },
           };
         },
@@ -274,26 +308,25 @@ export function createInMemoryDb(): AppDb {
         set(patch: Row) {
           let whereExpr: unknown = null;
           const apply = () => {
-            const updated: Row[] = [];
+            let count = 0;
             for (const row of store[tName]) {
               if (matchWhere(row, whereExpr)) {
                 Object.assign(row, patch);
-                updated.push(row);
+                count++;
               }
             }
-            return updated;
+            return { rowsAffected: count };
           };
           const builder = {
             where(expr: unknown) {
               whereExpr = expr;
               return builder;
             },
-            returning() {
-              return Promise.resolve(apply());
-            },
-            then<TResult1 = Row[], TResult2 = never>(
+            then<TResult1 = { rowsAffected: number }, TResult2 = never>(
               onfulfilled?:
-                | ((value: Row[]) => TResult1 | PromiseLike<TResult1>)
+                | ((value: { rowsAffected: number }) =>
+                    | TResult1
+                    | PromiseLike<TResult1>)
                 | null,
               onrejected?:
                 | ((reason: unknown) => TResult2 | PromiseLike<TResult2>)

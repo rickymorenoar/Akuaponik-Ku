@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, gte, gt, inArray, lte } from "drizzle-orm";
+import { and, desc, eq, gte, gt, inArray, isNull, lte } from "drizzle-orm";
 
 import type { AppDb } from "@/db";
 import { commands, devices, readings, settings } from "@/db/schema";
@@ -17,6 +17,18 @@ export class ServiceError extends Error {
   ) {
     super(message);
   }
+}
+
+function extractAffectedRows(result: unknown): number {
+  if (typeof result === "object" && result !== null) {
+    const r = result as { rowsAffected?: number; affectedRows?: number };
+    if (typeof r.rowsAffected === "number") return r.rowsAffected;
+    if (typeof r.affectedRows === "number") return r.affectedRows;
+  }
+  if (Array.isArray(result) && result.length > 0) {
+    return extractAffectedRows(result[0]);
+  }
+  return 0;
 }
 
 export async function registerDeviceService(
@@ -38,30 +50,27 @@ export async function registerDeviceService(
 
   const row = existing[0];
   if (!row) {
-    const [created] = await db
-      .insert(devices)
-      .values({
-        id: input.deviceId,
-        deviceKeyHash: hashDeviceKey(input.deviceKey),
-        pairingCodeHash: hashPairingCode(input.pairingCode),
-        ownerId: null,
-        name: null,
-        lastSeenAt: now,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning();
+    await db.insert(devices).values({
+      id: input.deviceId,
+      deviceKeyHash: hashDeviceKey(input.deviceKey),
+      pairingCodeHash: hashPairingCode(input.pairingCode),
+      ownerId: null,
+      name: null,
+      lastSeenAt: now,
+      createdAt: now,
+      updatedAt: now,
+    });
 
     await db
       .insert(settings)
       .values({
-        deviceId: created.id,
+        deviceId: input.deviceId,
         updatedAt: now,
       })
-      .onConflictDoNothing();
+      .onDuplicateKeyUpdate({ set: { updatedAt: now } });
 
     return {
-      deviceId: created.id,
+      deviceId: input.deviceId,
       claimed: false,
       ownershipReset: false,
     };
@@ -137,15 +146,8 @@ export async function claimDeviceService(
     );
   }
 
-  if (device.ownerId !== null) {
-    throw new ServiceError(
-      409,
-      "DEVICE_ALREADY_CLAIMED",
-      "Alat ini sudah dimiliki akun lain."
-    );
-  }
-
-  const [updated] = await db
+  // Klaim secara atomik: pastikan ownerId masih NULL dan pairingCodeHash masih cocok.
+  const updateRes = await db
     .update(devices)
     .set({
       ownerId: input.userId,
@@ -153,13 +155,33 @@ export async function claimDeviceService(
       pairingCodeHash: null,
       updatedAt: now,
     })
-    .where(eq(devices.id, device.id))
-    .returning();
+    .where(
+      and(
+        eq(devices.id, device.id),
+        isNull(devices.ownerId),
+        eq(devices.pairingCodeHash, codeHash)
+      )
+    );
 
+  if (extractAffectedRows(updateRes) !== 1) {
+    throw new ServiceError(
+      409,
+      "DEVICE_ALREADY_CLAIMED",
+      "Alat ini sudah dimiliki akun lain."
+    );
+  }
+
+  const updatedRows = await db
+    .select()
+    .from(devices)
+    .where(and(eq(devices.id, device.id), eq(devices.ownerId, input.userId)))
+    .limit(1);
+
+  const updated = updatedRows[0];
   return {
-    id: updated.id,
-    name: updated.name,
-    lastSeenAt: updated.lastSeenAt?.toISOString() ?? null,
+    id: updated?.id ?? device.id,
+    name: updated?.name ?? input.name.trim(),
+    lastSeenAt: updated?.lastSeenAt?.toISOString() ?? null,
   };
 }
 
@@ -168,6 +190,7 @@ export async function listUserDevicesService(
   userId: string,
   now: Date = new Date()
 ) {
+  // Tidak ada RLS di TiDB: wajib menyaring berdasarkan ownerId.
   const ownedDevices = await db
     .select()
     .from(devices)
@@ -227,18 +250,15 @@ export async function recordReadingService(
   const now = input.now ?? new Date();
   const recordedAt = input.recordedAt ?? now;
 
-  const [inserted] = await db
-    .insert(readings)
-    .values({
-      deviceId: input.deviceId,
-      temperatureC: input.temperatureC,
-      turbidityRaw: input.turbidityRaw,
-      waterLevel: input.waterLevel,
-      pumpOn: input.pumpOn,
-      filterCleaning: input.filterCleaning,
-      recordedAt,
-    })
-    .returning();
+  await db.insert(readings).values({
+    deviceId: input.deviceId,
+    temperatureC: input.temperatureC,
+    turbidityRaw: input.turbidityRaw,
+    waterLevel: input.waterLevel,
+    pumpOn: input.pumpOn,
+    filterCleaning: input.filterCleaning,
+    recordedAt,
+  });
 
   await db
     .update(devices)
@@ -249,8 +269,8 @@ export async function recordReadingService(
     .where(eq(devices.id, input.deviceId));
 
   return {
-    id: inserted.id,
-    recordedAt: inserted.recordedAt.toISOString(),
+    deviceId: input.deviceId,
+    recordedAt: recordedAt.toISOString(),
   };
 }
 
@@ -352,28 +372,26 @@ export async function createDeviceCommandService(
   const commandId = randomUUID();
   const ttlMs = (input.ttlSeconds ?? 120) * 1000;
   const expiresAt = new Date(now.getTime() + ttlMs);
+  const payload = input.payload ?? {};
 
-  const [created] = await db
-    .insert(commands)
-    .values({
-      id: commandId,
-      deviceId: device.id,
-      type: input.type,
-      payload: input.payload ?? {},
-      status: "pending",
-      expiresAt,
-      createdAt: now,
-    })
-    .returning();
+  await db.insert(commands).values({
+    id: commandId,
+    deviceId: device.id,
+    type: input.type,
+    payload,
+    status: "pending",
+    expiresAt,
+    createdAt: now,
+  });
 
   return {
-    id: created.id,
-    deviceId: created.deviceId,
-    type: created.type,
-    payload: created.payload,
-    status: created.status,
-    expiresAt: created.expiresAt.toISOString(),
-    createdAt: created.createdAt.toISOString(),
+    id: commandId,
+    deviceId: device.id,
+    type: input.type,
+    payload,
+    status: "pending",
+    expiresAt: expiresAt.toISOString(),
+    createdAt: now.toISOString(),
   };
 }
 
@@ -470,19 +488,18 @@ export async function ackDeviceCommandService(
     );
   }
 
-  const [updated] = await db
+  await db
     .update(commands)
     .set({
       status: input.status,
       ackedAt: now,
       ackDetail: input.detail ?? null,
     })
-    .where(eq(commands.id, cmd.id))
-    .returning();
+    .where(eq(commands.id, cmd.id));
 
   return {
-    id: updated.id,
-    status: updated.status,
-    ackedAt: updated.ackedAt?.toISOString() ?? null,
+    id: cmd.id,
+    status: input.status,
+    ackedAt: now.toISOString(),
   };
 }
