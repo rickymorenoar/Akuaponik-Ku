@@ -31,7 +31,7 @@ docs/       kontrak API dan diagram kabel
 ```
 ESP32  --HTTPS-->  Next.js API  <--HTTPS--  Flutter
                         |
-                    PostgreSQL
+                    TiDB
 ```
 - ESP32 dan aplikasi tidak bicara langsung. Semua lewat API.
 - Pakai REST dengan polling. ESP32 kirim data tiap 30 detik dan ambil perintah tiap 5 detik. Aplikasi refresh tiap 10 detik saat terbuka.
@@ -46,8 +46,24 @@ ESP32  --HTTPS-->  Next.js API  <--HTTPS--  Flutter
 | Simpan token | flutter_secure_storage |
 | Grafik | fl_chart |
 | Backend | Next.js Route Handlers |
-| Database | PostgreSQL + Drizzle ORM |
+| Database | TiDB Cloud + Drizzle ORM (MySQL) |
 | Validasi | zod |
+
+## TiDB
+- Database memakai TiDB Cloud (kompatibel MySQL) dengan Drizzle dialect MySQL. Tidak memakai Supabase atau PostgreSQL sama sekali.
+- Aplikasi dan ESP32 tidak mengakses database langsung, semua lewat API.
+- Connection string di `web/.env`, koneksi wajib TLS. Sediakan `.env.example` tanpa nilai asli.
+- Data sensor dan log lebih dari 30 hari dihapus otomatis. Cek dokumentasi TiDB untuk fitur TTL.
+- Cek dokumentasi resmi TiDB dan Drizzle untuk driver yang disarankan.
+
+## Akun dan login
+- Setiap orang daftar dan masuk dengan email dan password. Layar: Masuk dan Daftar akun, muncul setelah animasi masuk kalau belum ada sesi.
+- Login dibuat sendiri di API. Password disimpan sebagai hash argon2 atau bcrypt, tidak pernah teks asli.
+- Access token berumur pendek dan refresh token yang bisa dicabut. Rahasia penanda token ada di `web/.env`.
+- Token disimpan di flutter_secure_storage dan diperbarui otomatis. Pengguna tidak perlu login tiap buka aplikasi.
+- Tersedia tombol "Keluar". Saat keluar, notifikasi akun itu dibatalkan.
+- Pengguna hanya bisa melihat dan mengendalikan alat miliknya.
+- Batasi percobaan daftar dan masuk. Belum ada konfirmasi email dan lupa password di versi 1.
 
 ## Banyak alat dan pairing
 - Saat pertama menyala, ESP32 membuat tiga nilai acak dan menyimpannya di NVS: `deviceId`, `deviceKey` (rahasia, tidak pernah ditampilkan), dan `pairingCode` (8 karakter).
@@ -110,7 +126,7 @@ Tiap log: `id`, `deviceId`, `level`, `code`, `message`, `createdAt`.
 - Server menghapus log lebih dari 30 hari.
 
 ## Fitur versi 1 (urut pengerjaan)
-0. Login, daftar alat, tambah alat dengan kode, ganti nama, hapus alat.
+0. Daftar akun, login, daftar alat, tambah alat dengan kode, ganti nama, hapus alat.
 1. Dashboard per alat: suhu air, kekeruhan, level air, status pompa, waktu data terakhir.
 2. Tombol nyala/mati pompa dan tombol bersihkan saringan.
 3. Beri makan manual dan jadwal makan.
@@ -126,7 +142,9 @@ Di luar versi 1: push notification dari server, berbagi satu alat ke beberapa pe
 ## Kontrak API
 | Method | Path | Dipakai oleh |
 |---|---|---|
+| POST | /api/auth/register | Aplikasi |
 | POST | /api/auth/login | Aplikasi |
+| POST | /api/auth/refresh | Aplikasi |
 | POST | /api/device/register | ESP32 |
 | POST | /api/device/readings | ESP32 |
 | GET | /api/device/commands | ESP32 |
@@ -143,9 +161,8 @@ Di luar versi 1: push notification dari server, berbagi satu alat ke beberapa pe
 | POST | /api/device/logs | ESP32 |
 | GET | /api/logs?deviceId=&level= | Aplikasi |
 
-- Akun dibuat lewat skrip seed. Belum ada pendaftaran akun di versi 1. Token punya masa berlaku.
 - ESP32 wajib memverifikasi sertifikat HTTPS. Jangan pakai `setInsecure()`.
-- ESP32 memakai header `X-Device-Id` dan `X-Device-Key`. Jadwal dan batas diambil lewat `/api/device/config`. Aplikasi memakai `Authorization: Bearer <token>`.
+- ESP32 memakai header `X-Device-Id` dan `X-Device-Key`. Jadwal dan batas diambil lewat `/api/device/config`. Aplikasi memakai `Authorization: Bearer <token>` (lihat Akun dan login).
 - Semua input divalidasi dengan zod. Format error: `{ "error": { "code", "message" } }`.
 - Waktu disimpan dalam UTC, ditampilkan dalam WIB.
 
@@ -354,13 +371,13 @@ lib/
   theme/
   core/          # api client, error, util
   features/
+    auth/
     devices/     # daftar dan pairing alat
     dashboard/
     feeding/
     history/
     logs/
     settings/
-    auth/
 ```
 Tiap fitur berisi `data/`, `providers/`, `ui/`. Widget tidak memanggil dio langsung.
 
